@@ -1,5 +1,7 @@
-import streamlit as st
+import os
 import tempfile
+
+import streamlit as st
 
 from langchain_community.document_loaders import (
     PyPDFLoader,
@@ -101,12 +103,48 @@ if "chat" not in st.session_state:
 
 @st.cache_resource
 def get_llm():
+    try:
+        api_key = st.secrets["GOOGLE_API_KEY"]
+    except (KeyError, FileNotFoundError):
+        st.error(
+            "Google API key is missing. Add GOOGLE_API_KEY to "
+            ".streamlit/secrets.toml."
+        )
+        st.stop()
+
+    if not api_key or api_key == "PASTE_YOUR_KEY_HERE":
+        st.error(
+            "Google API key is not configured. Replace "
+            "PASTE_YOUR_KEY_HERE in .streamlit/secrets.toml."
+        )
+        st.stop()
 
     return ChatGoogleGenerativeAI(
-        model="Gemini-2.5-Flash",
-        google_api_key=st.secrets["GOOGLE_API_KEY"],
+        model="gemini-2.5-flash",
+        google_api_key=api_key,
         temperature=0.2
     )
+
+
+def gemini_error_message(error):
+    status_code = getattr(error, "status_code", None)
+    if status_code is None:
+        status_code = getattr(
+            getattr(error, "response", None),
+            "status_code",
+            None
+        )
+    if status_code is None:
+        status_code = getattr(error, "code", None)
+
+    if status_code == 401:
+        return "Invalid Google API key. Check GOOGLE_API_KEY in .streamlit/secrets.toml."
+    if status_code == 400:
+        return "Gemini rejected the request. Check the model name and request settings."
+    if status_code == 429:
+        return "Gemini rate limit reached. Please wait a moment and try again."
+    return "Gemini could not complete the request. Please try again."
+
 
 # --------------------------------------------------
 # EMBEDDINGS
@@ -129,16 +167,17 @@ def load_documents(files):
 
     for file in files:
 
-        with tempfile.NamedTemporaryFile(
-            delete=False
-        ) as tmp:
-
-            tmp.write(file.read())
-            path = tmp.name
+        path = None
 
         try:
+            with tempfile.NamedTemporaryFile(
+                delete=False,
+                suffix=os.path.splitext(file.name)[1]
+            ) as tmp:
+                tmp.write(file.getvalue())
+                path = tmp.name
 
-            if file.name.endswith(".pdf"):
+            if file.name.lower().endswith(".pdf"):
                 loader = PyPDFLoader(path)
 
             else:
@@ -161,23 +200,28 @@ def load_documents(files):
                 f"Error loading {file.name}: {e}"
             )
 
+        finally:
+            if path is not None:
+                os.unlink(path)
+
     return all_docs
 
 # --------------------------------------------------
 # VECTOR STORE
 # --------------------------------------------------
 
-@st.cache_resource
-def build_vectorstore(_documents):
+def build_vectorstore(documents):
 
     splitter = RecursiveCharacterTextSplitter(
-        chunk_size=1000,
-        chunk_overlap=200
+        chunk_size=800,
+        chunk_overlap=100
     )
 
-    split_docs = splitter.split_documents(
-        _documents
-    )
+    split_docs = [
+        doc
+        for doc in splitter.split_documents(documents)
+        if doc.page_content.strip()
+    ]
 
     embeddings = get_embeddings()
 
@@ -186,7 +230,7 @@ def build_vectorstore(_documents):
         embeddings
     )
 
-    return vectorstore
+    return vectorstore, len(split_docs)
 
 # --------------------------------------------------
 # RETRIEVAL
@@ -194,10 +238,15 @@ def build_vectorstore(_documents):
 
 def retrieve_docs(query, vectorstore):
 
-    return vectorstore.similarity_search_with_score(
+    results = vectorstore.similarity_search_with_score(
         query,
         k=8
     )
+    return [
+        (doc, score)
+        for doc, score in results
+        if doc.page_content.strip()
+    ]
 
 # --------------------------------------------------
 # PROMPT
@@ -242,11 +291,18 @@ if uploaded_files:
         uploaded_files
     )
 
-    vectorstore = build_vectorstore(
+    total_extracted_characters = sum(
+        len(doc.page_content.strip())
+        for doc in documents
+    )
+    if total_extracted_characters == 0:
+        st.error("No text could be extracted from this file")
+        st.stop()
+
+    vectorstore, chunk_count = build_vectorstore(
         documents
     )
-
-    llm = get_llm()
+    page_count = len(documents)
 
     query = st.chat_input(
         "💬 Ask your question..."
@@ -278,13 +334,12 @@ if uploaded_files:
                 ]
             )
 
-            chain = (
-                prompt
-                | llm
-                | parser
-            )
-
             try:
+                chain = (
+                    prompt
+                    | get_llm()
+                    | parser
+                )
 
                 answer = chain.invoke(
                     {
@@ -299,14 +354,16 @@ if uploaded_files:
             except Exception as e:
 
                 answer = (
-                    f"⚠️ Error: {str(e)}"
+                    f"⚠️ {gemini_error_message(e)}"
                 )
 
         st.session_state.chat.append(
             (
                 "ai",
                 answer,
-                retrieved_docs
+                retrieved_docs,
+                page_count,
+                chunk_count
             )
         )
 
@@ -356,13 +413,12 @@ Question 2
 """
             )
 
-            chain = (
-                quiz_prompt
-                | llm
-                | parser
-            )
-
             try:
+                chain = (
+                    quiz_prompt
+                    | get_llm()
+                    | parser
+                )
 
                 quiz = chain.invoke(
                     {
@@ -373,14 +429,16 @@ Question 2
             except Exception as e:
 
                 quiz = (
-                    f"⚠️ Quiz Error: {str(e)}"
+                    f"⚠️ Quiz generation failed: {gemini_error_message(e)}"
                 )
 
         st.session_state.chat.append(
             (
                 "ai",
                 quiz,
-                docs
+                docs,
+                page_count,
+                chunk_count
             )
         )
 
@@ -410,23 +468,37 @@ Question 2
                         "📄 Source Context"
                     ):
 
-                        for doc, score in msg[2]:
+                        if not msg[2]:
+                            st.warning("No relevant context found")
 
-                            st.markdown(
-                                f"**Source:** "
-                                f"{doc.metadata.get('source','Unknown')}"
-                            )
+                        for i, (doc, score) in enumerate(msg[2], 1):
+                            source = doc.metadata.get("source")
+                            page = doc.metadata.get("page")
+                            details = []
 
-                            st.markdown(
-                                f"**Similarity Score:** "
-                                f"{score:.4f}"
-                            )
+                            if source:
+                                details.append(f"Source: {source}")
 
-                            st.write(
-                                doc.page_content[:500]
-                            )
+                            if page is not None:
+                                if isinstance(page, int):
+                                    page += 1
+                                details.append(f"Page: {page}")
 
+                            if details:
+                                st.caption(" · ".join(details))
+
+                            st.markdown(f"**{i}.** {doc.page_content[:500]}")
+                            st.caption(f"Similarity Score: {score:.4f}")
                             st.divider()
+
+                        if len(msg) > 4:
+                            pages, chunks = msg[3], msg[4]
+                        else:
+                            pages, chunks = page_count, chunk_count
+                        st.caption(
+                            f"Pages: {pages} · Chunks: {chunks} · "
+                            f"Retrieved docs: {len(msg[2])}"
+                        )
 
 # --------------------------------------------------
 # EMPTY STATE
