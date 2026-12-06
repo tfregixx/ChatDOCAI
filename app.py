@@ -1,5 +1,9 @@
+import csv
 import os
 import tempfile
+import time
+import uuid
+from datetime import datetime, timezone
 
 import streamlit as st
 
@@ -26,6 +30,7 @@ from langchain_core.output_parsers import StrOutputParser
 from langchain_text_splitters import (
     RecursiveCharacterTextSplitter
 )
+from model_config import EMBEDDING_MODEL_NAME
 
 # --------------------------------------------------
 # PAGE CONFIG
@@ -97,6 +102,31 @@ LANG_MAP = {
 if "chat" not in st.session_state:
     st.session_state.chat = []
 
+if "usage_session_id" not in st.session_state:
+    st.session_state.usage_session_id = str(uuid.uuid4())
+
+
+def log_usage(file_size_bytes, response_time_seconds):
+    results_dir = os.path.join(os.path.dirname(__file__), "results")
+    os.makedirs(results_dir, exist_ok=True)
+    log_path = os.path.join(results_dir, "usage_log.csv")
+    write_header = not os.path.exists(log_path) or os.path.getsize(log_path) == 0
+
+    with open(log_path, "a", newline="", encoding="utf-8") as log_file:
+        writer = csv.writer(log_file)
+        if write_header:
+            writer.writerow(
+                ["timestamp_utc", "session_id", "file_size_bytes", "response_time_seconds"]
+            )
+        writer.writerow(
+            [
+                datetime.now(timezone.utc).isoformat(),
+                st.session_state.usage_session_id,
+                file_size_bytes,
+                round(response_time_seconds, 6),
+            ]
+        )
+
 # --------------------------------------------------
 # GEMINI
 # --------------------------------------------------
@@ -154,7 +184,7 @@ def gemini_error_message(error):
 def get_embeddings():
 
     return HuggingFaceEmbeddings(
-        model_name="sentence-transformers/paraphrase-multilingual-mpnet-base-v2"
+        model_name=EMBEDDING_MODEL_NAME
     )
 
 # --------------------------------------------------
@@ -313,6 +343,7 @@ if uploaded_files:
     # ----------------------------------------------
 
     if query:
+        response_started = time.perf_counter()
 
         st.session_state.chat.append(
             ("user", query)
@@ -356,6 +387,14 @@ if uploaded_files:
                 answer = (
                     f"⚠️ {gemini_error_message(e)}"
                 )
+
+        try:
+            log_usage(
+                sum(uploaded_file.size for uploaded_file in uploaded_files),
+                time.perf_counter() - response_started,
+            )
+        except OSError as e:
+            st.warning(f"Usage logging failed: {e}")
 
         st.session_state.chat.append(
             (

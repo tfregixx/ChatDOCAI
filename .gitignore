@@ -1,4 +1,7 @@
 .streamlit/secrets.toml
 vector_db*/
+.venv/
+__pycache__/
+results/
 test_pdfs/
-test_pdfs/
+test_pdfs_long/
